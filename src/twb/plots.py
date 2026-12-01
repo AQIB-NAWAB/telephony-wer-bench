@@ -81,7 +81,9 @@ def plot_latency(report: dict, path: Path) -> Path:
                 ax.text(x, y, f"{y:.0f}", ha="center", va="bottom", fontsize=8, color="#333333")
         ax.set_xticks(range(len(conds)))
         ax.set_xticklabels(conds, fontsize=8, rotation=15)
-        ax.set_ylim(0, ax.get_ylim()[1] * 1.08)
+        ymax = ax.get_ylim()[1]
+        if ymax > 0:
+            ax.set_ylim(0, ymax * 1.08)
         ax.set_title(title, loc="left", fontsize=11)
         _style(ax)
     handles, labels = axes[0].get_legend_handles_labels()

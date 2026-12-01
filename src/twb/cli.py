@@ -73,7 +73,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_report(args: argparse.Namespace) -> int:
     from .report import build_report, render_text, write_report
 
-    report = build_report(args.runs, baseline=args.baseline, only=args.only)
+    report = build_report(args.runs, baseline=args.baseline, only=args.only, keywords=args.keywords)
     paths = write_report(report, args.out, charts=not args.no_charts)
     print(render_text(report))
     print("\nwrote:")
@@ -129,11 +129,17 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--only", nargs="+", help="run only these condition names")
     r.set_defaults(fn=cmd_run)
 
-    rp = sub.add_parser("report", help="score run folders and write JSON, Markdown and charts")
+    rp = sub.add_parser("report", help="score run folders and write JSON, Markdown, HTML and charts")
     rp.add_argument("runs", nargs="+", help="run folders written by `twb run`")
     rp.add_argument("--out", default="twb-report")
     rp.add_argument("--baseline", help="baseline condition name (default: first condition)")
     rp.add_argument("--only", nargs="+", help="report only these condition names, in this order")
+    rp.add_argument(
+        "--keywords",
+        action="append",
+        default=None,
+        help="comma-separated keywords/phrases or path to a newline-delimited entity list (repeatable)",
+    )
     rp.add_argument("--no-charts", action="store_true")
     rp.set_defaults(fn=cmd_report)
 

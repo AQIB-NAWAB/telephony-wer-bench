@@ -143,12 +143,18 @@ def test_oracle_scores_zero_wer(oracle_run):
 
 
 def test_report_files_and_content(oracle_run, tmp_path):
-    report = build_report([oracle_run / "run"])
+    report = build_report([oracle_run / "run"], keywords=["the,and"])
     assert report["baseline_condition"] == "clean-16k"
+    assert report["keywords"] == ["the", "and"]
     cond = report["providers"]["oracle"]["conditions"]["mulaw-8k"]
     assert cond["wer"] == 0.0 and cond["utterances"] == 3
+    assert "numeric_error_rate" in cond and "keyword_error_rate" in cond
+    assert "top_confusions" in report["providers"]["oracle"]
+    assert len(report["providers"]["oracle"]["utterances"]) == 6
+    assert "pareto_frontier" in report and report["pareto_frontier"]["overall"]
     md = render_markdown(report)
     assert "| mulaw-8k |" in md and "oracle" in md
+    assert "Num ER" in md and "Key ER" in md and "Pareto frontier" in md
     paths = write_report(report, tmp_path / "rep")
     names = {p.name for p in paths}
     assert names == {"report.json", "report.md", "wer_by_condition.png", "latency_by_condition.png"}
