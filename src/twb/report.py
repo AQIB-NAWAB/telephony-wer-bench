@@ -454,6 +454,8 @@ def render_text(report: dict) -> str:
 
 
 def write_report(report: dict, out_dir: str | Path, charts: bool = True) -> list[Path]:
+    from .html_report import render_html
+
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -462,6 +464,9 @@ def write_report(report: dict, out_dir: str | Path, charts: bool = True) -> list
     paths.append(p)
     p = out / "report.md"
     p.write_text(render_markdown(report))
+    paths.append(p)
+    p = out / "report.html"
+    p.write_text(render_html(report))
     paths.append(p)
     if charts:
         from .plots import plot_latency, plot_wer

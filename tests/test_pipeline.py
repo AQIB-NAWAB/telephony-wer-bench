@@ -157,7 +157,7 @@ def test_report_files_and_content(oracle_run, tmp_path):
     assert "Num ER" in md and "Key ER" in md and "Pareto frontier" in md
     paths = write_report(report, tmp_path / "rep")
     names = {p.name for p in paths}
-    assert names == {"report.json", "report.md", "wer_by_condition.png", "latency_by_condition.png"}
+    assert names == {"report.json", "report.md", "report.html", "wer_by_condition.png", "latency_by_condition.png"}
     assert all(p.stat().st_size > 0 for p in paths)
     json.loads((tmp_path / "rep" / "report.json").read_text())
 
