@@ -8,10 +8,11 @@ flowchart LR
     MAN --> RUN[twb run]
     RUN -->|20 ms frames,<br/>real-time pace| PROV{{Provider session}}
     PROV --> LOCAL[Vosk / faster-whisper<br/>local]
-    PROV --> CLOUD[Deepgram, AssemblyAI, OpenAI,<br/>Google, Azure - untested]
+    PROV --> CLOUD[Deepgram, AssemblyAI, OpenAI,<br/>Google, Azure - protocol-tested]
     PROV -->|partial / final events<br/>with timestamps| RES[(results.jsonl<br/>run.json)]
     RES --> REP[twb report]
-    REP --> OUT[report.json<br/>report.md<br/>charts]
+    REP --> OUT[report.json<br/>report.md<br/>report.html<br/>charts]
+    OUT --> DIFF[twb diff<br/>paired bootstrap CI gates]
 ```
 
 ## Modules
@@ -20,14 +21,16 @@ flowchart LR
 | --- | --- |
 | `audio.py` | Read and write audio, resample, cut into 20 ms frames, energy-based speech bounds |
 | `codecs.py` | G.711 mu-law and A-law in numpy, Opus narrowband through ffmpeg |
-| `impair.py` | Packet loss masks, concealment, jitter buffer, noise generators, SNR mixing |
+| `impair.py` | Packet loss masks, Gilbert-Elliott Markov bursts, concealment, jitter buffer, acoustic echo, soft clipping, noise, SNR mixing |
 | `conditions.py` | Condition schema, validation, deterministic seeds, applying a chain |
 | `datasets.py` | Bundled sample, LibriSpeech fetch, loader for your own folder |
 | `prepare.py` | Writes WAV files and the manifest |
 | `runner.py` | Real-time pacing, session loop, process pool, run output |
+| `streamresample.py` | Stateful 2x and rational FIR resamplers (e.g. 8 kHz -> 16 kHz, 16 kHz -> 24 kHz) |
 | `providers/` | One class per STT provider behind a small `Provider` and `Session` interface |
-| `metrics.py`, `normalize.py` | WER, CER, latency, stability, text normalization |
-| `report.py`, `plots.py` | Scoring of run folders, bootstrap CI, Markdown, JSON and charts |
+| `metrics.py`, `normalize.py` | WER, CER, numeric/keyword ER, confusion pairs, Pareto frontier, latency, stability, text normalization |
+| `report.py`, `html_report.py`, `plots.py` | Scoring of run folders, bootstrap CI, JSON, Markdown, self-contained HTML lab report, and PNG charts |
+| `diff.py` | Regression diff between two `report.json` files with paired utterance bootstrap CIs and CI exit-code gates |
 
 ## Provider interface
 

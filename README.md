@@ -2,7 +2,7 @@
 
 Measure how well a streaming speech-to-text service handles phone audio.
 
-`twb` takes clean speech, makes it sound like a phone call (8 kHz, G.711, packet loss, noise, jitter), streams it to your provider in real time, and reports word error rate, latency and how much the partial transcript changes its mind. Every impairment is seeded, so a run can be repeated exactly.
+`twb` takes clean speech, makes it sound like a phone call (8 kHz, G.711/Opus, Gilbert-Elliott burst packet loss, acoustic echo, soft mic clipping, noise, jitter), streams it to your provider in real time, and reports word/character/entity/keyword error rates, top word confusions, WER-vs-latency Pareto frontier, streaming latency, and partial stability. Every impairment is seeded, so a run can be repeated byte for byte.
 
 [Landing page](https://telephony-wer-bench.vercel.app) · [Docs](docs/) · Related: [voice-eval-toolkit](https://github.com/AQIB-NAWAB/voice-eval-toolkit)
 
@@ -58,7 +58,7 @@ The same utterance through four of the conditions:
 
 ![Spectrograms of one utterance: clean 16 kHz, 8 kHz mu-law, 8 kHz with 10 percent loss, 8 kHz with 10 dB noise](docs/images/spectrograms.png)
 
-Order of operations, defaults and fields are in [docs/conditions.md](docs/conditions.md). In short: noise at source rate, resample to 8 kHz, codec (mu-law, A-law, or Opus 12 kbps through ffmpeg), late packets become loss (jitter), random or burst loss, then simple concealment (repeat the last frame with decay).
+Order of operations, defaults and fields are in [docs/conditions.md](docs/conditions.md). In short: noise at source rate, acoustic echo / sidetone slapback, soft microphone clipping (`tanh` overdrive), resample to 8 kHz, codec (mu-law, A-law, or Opus 12 kbps through ffmpeg), late packets become loss (jitter), random or explicit 2-state Markov Gilbert-Elliott burst loss, then simple concealment (repeat the last frame with decay).
 
 G.711 is implemented in numpy from the ITU reference. Decoding matches ffmpeg exactly for all 256 codes. Encoding can differ from ffmpeg by one quantization step near segment boundaries, and the tests document that.
 
@@ -84,32 +84,39 @@ twb prepare --conditions examples/conditions.yaml --out twb-data/prepared
 # 2. run: streams in real time to a provider
 twb run twb-data/prepared --provider vosk --workers 4 --out twb-runs/vosk
 
-# 3. report: JSON, Markdown and charts
+# 3. report: JSON, Markdown, self-contained interactive HTML lab report, and charts
 twb report twb-runs/vosk --out twb-report
+
+# optional: track domain entities/keywords (comma-separated or newline file)
+twb report twb-runs/vosk twb-runs/whisper --keywords "order number,credit card" --out twb-report
+
+# 4. diff: compare two reports with paired utterance bootstrap CIs and CI regression gates
+twb diff baseline/report.json candidate/report.json \
+  --max-wer-regression 0.02 --max-latency-regression-ms 100
 ```
 
 To use more audio, `twb fetch -n 40` downloads LibriSpeech test-clean (about 350 MB) and keeps 40 utterances, or point `--source` at your own folder with a `source.jsonl` or `transcripts.tsv`. Runs are real time, so the wall time is roughly total audio divided by the number of workers.
 
-`twb report` takes several run folders and compares providers side by side. `twb providers` shows which providers can start on your machine.
+`twb report` takes several run folders, compares providers side by side, and writes `report.json`, `report.md`, `report.html` (zero external CDN dependencies: dark lab-report tables, inline SVG WER-vs-latency Pareto scatter plot, confusion pairs table, and filterable utterance error inspector), plus PNG charts. `twb diff` exits with code `1` when any regression threshold is breached, making it drop-in for CI. `twb providers` shows which providers can start on your machine.
 
 ## Providers
 
 | Provider | Status |
 | --- | --- |
-| `vosk` | Tested. Local, natively streaming. |
-| `whisper` (faster-whisper) | Tested. Local, streaming simulated by re-decoding. |
+| `vosk` | Live-benchmarked. Local, natively streaming. |
+| `whisper` (faster-whisper) | Live-benchmarked. Local, streaming simulated by re-decoding. |
 | `oracle` | Debug only. Reads the reference text, so it cannot be reported. |
-| `deepgram` | Untested. Written from the public docs, never run. |
-| `assemblyai` | Untested. |
-| `openai-realtime` | Untested. |
-| `google` | Untested. |
-| `azure` | Untested. |
+| `deepgram` | Protocol-tested with mocks; not live-benchmarked yet. |
+| `assemblyai` | Protocol-tested with mocks (buffers 20 ms frames to 100 ms chunks); not live-benchmarked yet. |
+| `openai-realtime` | Protocol-tested with mocks (8 kHz mu-law / stateful 16→24 kHz PCM); not live-benchmarked yet. |
+| `google` | Protocol-tested with mocks; not live-benchmarked yet. |
+| `azure` | Protocol-tested with mocks; not live-benchmarked yet. |
 
-Cloud adapters import their SDKs only when used and read keys from environment variables. If you run one, please open an issue or pull request with what you found. See [CONTRIBUTING.md](CONTRIBUTING.md) to add a provider.
+Cloud adapters import their SDKs only when used, read keys from environment variables, and have mocked streaming protocol tests in `tests/test_providers.py` verifying auth headers, frame chunking, partial/final parsing, and error handling. None of the five cloud adapters have been live-benchmarked against hosted APIs yet — if you run one, please open an issue or pull request with your results. See [CONTRIBUTING.md](CONTRIBUTING.md) to add a provider.
 
 ## Metrics
 
-WER and CER with a documented normalizer, per-condition breakdown with bootstrap intervals, time to first partial, final latency, partial stability (retraction and flicker), and real-time factor for local providers. Definitions and caveats: [docs/metrics.md](docs/metrics.md).
+WER, CER, numeric/alphanumeric entity error rate, custom keyword error rate (`--keywords`), per-provider top word confusion pairs, WER-vs-latency Pareto frontier, paired bootstrap regression diffs (`twb diff`), per-condition bootstrap intervals, time to first partial, final latency, partial stability (retraction and flicker), and real-time factor for local providers. Definitions and caveats: [docs/metrics.md](docs/metrics.md).
 
 ## Regenerate the images
 
@@ -137,4 +144,4 @@ Covers the codecs, packet loss, normalization, WER math, frame pacing and the re
 
 Code is MIT. The bundled sample and the evaluation set come from [LibriSpeech](https://www.openslr.org/12) test-clean (CC BY 4.0, Panayotov et al., 2015). Attribution is in `src/twb/data/sample/LICENSE.txt`.
 
-Built by [Aqib Nawab](https://aqibnawab.vercel.app/).
+Built by [Aqib Nawab](https://www.aqibnawab.top/).
