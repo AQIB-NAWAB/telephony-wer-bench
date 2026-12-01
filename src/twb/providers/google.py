@@ -1,4 +1,4 @@
-"""Google Cloud Speech-to-Text v1 streaming. UNTESTED: written from the public docs, never run.
+"""Google Cloud Speech-to-Text v1 streaming. Protocol-tested with mocks; not live-benchmarked yet.
 
 Needs ``pip install google-cloud-speech`` and Application Default Credentials
 (GOOGLE_APPLICATION_CREDENTIALS). Audio goes out as LINEAR16 at the test set's rate.
@@ -6,23 +6,28 @@ Needs ``pip install google-cloud-speech`` and Application Default Credentials
 
 from __future__ import annotations
 
-import contextlib
 import queue
 import threading
+
+import numpy as np
 
 from .base import MissingDependency, Provider, RawEvent, Session, now
 
 
 class _Session(Session):
-    def __init__(self, client, speech, sample_rate: int, model: str) -> None:
+    def __init__(self, client, speech, sample_rate: int, model: str, language_code: str = "en-US") -> None:
+        if sample_rate <= 0:
+            raise ValueError(f"google: invalid sample_rate {sample_rate}")
         self.speech = speech
         self.audio_q: queue.Queue[bytes | None] = queue.Queue()
         self.events: queue.SimpleQueue[RawEvent] = queue.SimpleQueue()
+        self.error: str | None = None
+        self._closed = False
         config = speech.StreamingRecognitionConfig(
             config=speech.RecognitionConfig(
                 encoding=speech.RecognitionConfig.AudioEncoding.LINEAR16,
                 sample_rate_hertz=sample_rate,
-                language_code="en-US",
+                language_code=language_code,
                 model=model,
             ),
             interim_results=True,
@@ -33,18 +38,25 @@ class _Session(Session):
                 yield speech.StreamingRecognizeRequest(audio_content=chunk)
 
         def run():
-            with contextlib.suppress(Exception):
+            try:
                 for resp in client.streaming_recognize(config, requests()):
                     for r in resp.results:
                         if r.alternatives:
-                            kind = "final" if r.is_final else "partial"
-                            self.events.put(RawEvent(kind, r.alternatives[0].transcript, now()))
+                            text = r.alternatives[0].transcript
+                            if text and text.strip():
+                                kind = "final" if r.is_final else "partial"
+                                self.events.put(RawEvent(kind, text, now()))
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {exc}"
 
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
 
     def send(self, pcm) -> None:
-        self.audio_q.put(pcm.tobytes())
+        if self.error:
+            raise RuntimeError(self.error)
+        if not self._closed:
+            self.audio_q.put(np.asarray(pcm, dtype="<i2").tobytes())
 
     def poll(self) -> list[RawEvent]:
         out = []
@@ -55,17 +67,29 @@ class _Session(Session):
                 return out
 
     def finish(self) -> list[RawEvent]:
-        self.audio_q.put(None)
+        if not self._closed:
+            self._closed = True
+            self.audio_q.put(None)
         self.thread.join(timeout=20)
-        return self.poll()
+        out = self.poll()
+        if self.error:
+            raise RuntimeError(self.error)
+        return out
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.audio_q.put(None)
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=1.0)
 
 
 class GoogleProvider(Provider):
     name = "google"
     tested = False
-    description = "Google Cloud Speech-to-Text v1 streaming. Adapter not run yet."
+    description = "Google Cloud Speech-to-Text v1 streaming (protocol-tested with mocks; not live-benchmarked yet)."
 
-    def __init__(self, model: str = "telephony") -> None:
+    def __init__(self, model: str = "telephony", language_code: str = "en-US") -> None:
         try:
             from google.cloud import speech
         except ImportError as exc:
@@ -73,7 +97,8 @@ class GoogleProvider(Provider):
         self.speech = speech
         self.client = speech.SpeechClient()
         self.model = model
+        self.language_code = language_code
         self.name = f"google-{model}"
 
     def open(self, sample_rate: int, reference: str | None = None):
-        return _Session(self.client, self.speech, sample_rate, self.model)
+        return _Session(self.client, self.speech, sample_rate, self.model, self.language_code)

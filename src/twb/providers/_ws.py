@@ -28,21 +28,31 @@ class WebSocketSession(Session):
         self.ws = _connect(self.url, headers)
         self.events: queue.SimpleQueue[RawEvent] = queue.SimpleQueue()
         self.done = threading.Event()
+        self._closing = False
         self.error: str | None = None
         self.thread = threading.Thread(target=self._recv, daemon=True)
-        self.on_open()
+        try:
+            self.on_open()
+        except Exception:
+            self.close()
+            raise
         self.thread.start()
 
     # hooks ------------------------------------------------------------
     def on_open(self) -> None:  # noqa: B027
         """Send any setup messages."""
 
-    def encode(self, pcm) -> bytes | str:  # pragma: no cover - interface
+    def encode(self, pcm) -> bytes | str | None:  # pragma: no cover - interface
+        """Encode one 20 ms int16 frame into a wire payload, or ``None`` if buffering."""
         raise NotImplementedError
 
     def parse(self, message: dict) -> list[tuple[str, str]]:  # pragma: no cover - interface
         """Map one server message to (kind, text) events. Return [] to ignore it."""
         raise NotImplementedError
+
+    def parse_error(self, message: dict) -> str | None:
+        """Return an error string if ``message`` represents a server-side protocol error."""
+        return None
 
     def end_messages(self) -> list[bytes | str]:  # pragma: no cover - interface
         raise NotImplementedError
@@ -57,18 +67,30 @@ class WebSocketSession(Session):
                 if isinstance(raw, bytes):
                     continue
                 msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    continue
+                err = self.parse_error(msg)
+                if err:
+                    self.error = err
+                    break
                 stamp = now()
                 for kind, text in self.parse(msg):
-                    self.events.put(RawEvent(kind, text, stamp))
+                    if text and text.strip():
+                        self.events.put(RawEvent(kind, text, stamp))
                 if self.is_last(msg):
                     break
-        except Exception as exc:  # connection closed or bad message
-            self.error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # connection closed or malformed message
+            if not self._closing and type(exc).__name__ != "ConnectionClosedOK":
+                self.error = f"{type(exc).__name__}: {exc}"
         finally:
             self.done.set()
 
     def send(self, pcm) -> None:
-        self.ws.send(self.encode(pcm))
+        if self.error:
+            raise RuntimeError(self.error)
+        payload = self.encode(pcm)
+        if payload is not None:
+            self.ws.send(payload)
 
     def poll(self) -> list[RawEvent]:
         out = []
@@ -79,13 +101,26 @@ class WebSocketSession(Session):
                 return out
 
     def finish(self) -> list[RawEvent]:
-        for m in self.end_messages():
-            self.ws.send(m)
-        self.done.wait(self.close_wait_s)
-        out = self.poll()
-        self.close()
+        try:
+            if not self.error and not self.done.is_set():
+                for m in self.end_messages():
+                    try:
+                        self.ws.send(m)
+                    except Exception as exc:
+                        if not self.done.is_set() and not self.error:
+                            self.error = f"{type(exc).__name__}: {exc}"
+                        break
+            self.done.wait(self.close_wait_s)
+            out = self.poll()
+        finally:
+            self.close()
+        if self.error:
+            raise RuntimeError(self.error)
         return out
 
     def close(self) -> None:
+        self._closing = True
         with contextlib.suppress(Exception):
             self.ws.close()
+        if hasattr(self, "thread") and self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=1.0)
