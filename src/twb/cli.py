@@ -82,6 +82,38 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_diff(args: argparse.Namespace) -> int:
+    from .diff import diff_reports, load_report_json, render_diff_markdown, render_diff_text
+
+    base_rep = load_report_json(args.base)
+    new_rep = load_report_json(args.new)
+    res = diff_reports(
+        base_rep,
+        new_rep,
+        base_provider=args.base_provider,
+        new_provider=args.new_provider,
+        only=args.only,
+        max_wer_regression=args.max_wer_regression,
+        max_latency_regression_ms=args.max_latency_regression_ms,
+        max_ttfp_regression_ms=args.max_ttfp_regression_ms,
+        max_flicker_regression=args.max_flicker_regression,
+        bootstrap_iters=args.bootstrap_iters,
+        seed=args.seed,
+    )
+    if args.format == "json":
+        rendered = json.dumps(res, indent=2) + "\n"
+    elif args.format == "markdown":
+        rendered = render_diff_markdown(res)
+    else:
+        rendered = render_diff_text(res)
+    print(rendered, end="" if rendered.endswith("\n") else "\n")
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered if rendered.endswith("\n") else rendered + "\n")
+    return 0 if res["passed"] else 1
+
+
 def cmd_providers(args: argparse.Namespace) -> int:
     from .providers import PROVIDERS, make_provider
 
@@ -142,6 +174,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rp.add_argument("--no-charts", action="store_true")
     rp.set_defaults(fn=cmd_report)
+
+    df = sub.add_parser("diff", help="compare two report.json files with paired bootstrap CIs and CI gates")
+    df.add_argument("base", help="baseline report.json (or report directory)")
+    df.add_argument("new", help="candidate report.json (or report directory)")
+    df.add_argument("--base-provider", help="provider name in baseline report")
+    df.add_argument("--new-provider", help="provider name in candidate report")
+    df.add_argument("--only", nargs="+", help="compare only these condition names")
+    df.add_argument(
+        "--max-wer-regression",
+        type=float,
+        help="fail with exit code 1 if WER increases by more than this fraction (e.g. 0.02 for +2 pp)",
+    )
+    df.add_argument(
+        "--max-latency-regression-ms",
+        type=float,
+        help="fail with exit code 1 if final latency p50 increases by more than this many ms",
+    )
+    df.add_argument(
+        "--max-ttfp-regression-ms",
+        type=float,
+        help="fail with exit code 1 if first-partial latency p50 increases by more than this many ms",
+    )
+    df.add_argument(
+        "--max-flicker-regression",
+        type=float,
+        help="fail with exit code 1 if flicker rate increases by more than this fraction",
+    )
+    df.add_argument("--bootstrap-iters", type=int, default=2000, help="paired bootstrap resamples (default 2000)")
+    df.add_argument("--seed", type=int, default=0, help="bootstrap RNG seed")
+    df.add_argument("--format", choices=("text", "markdown", "json"), default="text")
+    df.add_argument("--out", help="optional path to write the rendered diff")
+    df.set_defaults(fn=cmd_diff)
 
     pv = sub.add_parser("providers", help="list providers and whether they can start here")
     pv.set_defaults(fn=cmd_providers)
