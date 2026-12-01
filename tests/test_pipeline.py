@@ -33,6 +33,36 @@ def test_condition_validation():
         condition_from_dict({"name": "bad", "sample_rate": 8000, "noise": {"type": "pink"}})
     with pytest.raises(ValueError):
         condition_from_dict({"name": "bad", "sample_rate": 11025})
+    with pytest.raises(ValueError):
+        condition_from_dict({"name": "bad", "sample_rate": 8000, "burst_loss_p_good_to_bad": 0.1})
+    with pytest.raises(ValueError):
+        condition_from_dict({"name": "bad", "sample_rate": 8000, "echo_delay_ms": -5})
+    with pytest.raises(ValueError):
+        condition_from_dict({"name": "bad", "sample_rate": 8000, "echo_attenuation_db": -2})
+    with pytest.raises(ValueError):
+        condition_from_dict({"name": "bad", "sample_rate": 8000, "clip_db": -1})
+
+
+def test_apply_condition_with_ge_burst_echo_and_clip_is_deterministic(speechish):
+    audio, sr = speechish
+    c = Condition(
+        name="harsh",
+        sample_rate=8000,
+        codec="mulaw",
+        echo_delay_ms=60.0,
+        echo_attenuation_db=10.0,
+        clip_db=10.0,
+        burst_loss_p_good_to_bad=0.05,
+        burst_loss_p_bad_to_good=0.25,
+    )
+    c.validate()
+    a = apply_condition(c, audio, sr, seed=99)
+    b = apply_condition(c, audio, sr, seed=99)
+    d = apply_condition(c, audio, sr, seed=100)
+    assert a.sample_rate == 8000 and len(a.audio) == len(audio) // 2
+    assert np.array_equal(a.audio, b.audio)
+    assert not np.array_equal(a.audio, d.audio)
+    assert 0.0 <= a.realised_loss <= 1.0
 
 
 def test_example_conditions_files_parse():

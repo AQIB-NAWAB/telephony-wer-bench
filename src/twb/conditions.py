@@ -21,9 +21,14 @@ class Condition:
     opus_bitrate: int = 12000
     loss: float = 0.0
     loss_burst: float = 0.0
+    burst_loss_p_good_to_bad: float = 0.0
+    burst_loss_p_bad_to_good: float = 0.0
     plc: str = "repeat"  # repeat | none
     jitter_ms: float = 0.0
     jitter_buffer_ms: float = 60.0
+    echo_delay_ms: float = 0.0
+    echo_attenuation_db: float = 12.0
+    clip_db: float = 0.0
     noise_type: str = "none"  # none | white | pink | brown | babble
     snr_db: float | None = None
     description: str = ""
@@ -42,6 +47,20 @@ class Condition:
             raise ValueError(f"{self.name}: unknown noise type {self.noise_type!r}")
         if not 0.0 <= self.loss < 1.0:
             raise ValueError(f"{self.name}: loss must be in [0, 1)")
+        if not 0.0 <= self.loss_burst < 1.0:
+            raise ValueError(f"{self.name}: loss_burst must be in [0, 1)")
+        if not 0.0 <= self.burst_loss_p_good_to_bad <= 1.0:
+            raise ValueError(f"{self.name}: burst_loss_p_good_to_bad must be in [0, 1]")
+        if not 0.0 <= self.burst_loss_p_bad_to_good <= 1.0:
+            raise ValueError(f"{self.name}: burst_loss_p_bad_to_good must be in [0, 1]")
+        if self.burst_loss_p_good_to_bad > 0.0 and self.burst_loss_p_bad_to_good <= 0.0:
+            raise ValueError(f"{self.name}: burst_loss_p_bad_to_good must be > 0 when burst_loss_p_good_to_bad > 0")
+        if self.echo_delay_ms < 0.0:
+            raise ValueError(f"{self.name}: echo_delay_ms must be >= 0")
+        if self.echo_attenuation_db < 0.0:
+            raise ValueError(f"{self.name}: echo_attenuation_db must be >= 0")
+        if self.clip_db < 0.0:
+            raise ValueError(f"{self.name}: clip_db must be >= 0")
 
     def params(self) -> dict:
         d = asdict(self)
@@ -102,14 +121,20 @@ def apply_condition(
         else:
             noise = impair.noise_signal(cond.noise_type, len(x), sr, rng)
         x = impair.add_noise(x, sr, noise, float(cond.snr_db))
-    # 2. sample rate
+    # 2. acoustic echo / sidetone slapback at the caller's handset/room
+    if cond.echo_delay_ms > 0:
+        x = impair.acoustic_echo(x, sr, cond.echo_delay_ms, cond.echo_attenuation_db)
+    # 3. soft microphone clipping at caller's preamp/ADC
+    if cond.clip_db > 0:
+        x = impair.soft_clip(x, cond.clip_db)
+    # 4. sample rate
     x = resample(x, sr, cond.sample_rate)
-    # 3. codec
+    # 5. codec
     if cond.codec in ("mulaw", "alaw"):
         x = codecs.g711_roundtrip(x, cond.codec)
     elif cond.codec == "opus":
         x = codecs.opus_narrowband_roundtrip(x, cond.sample_rate, cond.opus_bitrate)
-    # 4. network: jitter-buffer misses, then random loss, both concealed
+    # 6. network: jitter-buffer misses, random/legacy loss, Gilbert-Elliott burst loss
     realised = 0.0
     if cond.jitter_ms > 0:
         x, jl = impair.jitter(x, cond.sample_rate, cond.jitter_ms, cond.jitter_buffer_ms, rng, cond.plc)
@@ -117,4 +142,14 @@ def apply_condition(
     if cond.loss > 0:
         x, rl = impair.packet_loss(x, cond.sample_rate, cond.loss, rng, cond.plc, cond.loss_burst)
         realised = 1.0 - (1.0 - realised) * (1.0 - rl)
+    if cond.burst_loss_p_good_to_bad > 0:
+        x, bl = impair.gilbert_elliott_loss(
+            x,
+            cond.sample_rate,
+            cond.burst_loss_p_good_to_bad,
+            cond.burst_loss_p_bad_to_good,
+            rng,
+            cond.plc,
+        )
+        realised = 1.0 - (1.0 - realised) * (1.0 - bl)
     return Applied(np.clip(x, -1.0, 1.0).astype(np.float32), cond.sample_rate, realised)

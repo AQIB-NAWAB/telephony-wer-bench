@@ -106,3 +106,119 @@ def test_babble_signal_unit_rms():
     clips = [rng.standard_normal(8000).astype(np.float32) for _ in range(3)]
     b = impair.babble_signal(clips, 20000, rng)
     assert len(b) == 20000 and rms(b) == pytest.approx(1.0, rel=1e-3)
+
+
+def test_gilbert_elliott_exact_markov_statistics():
+    p_gb, p_bg = 0.03, 0.30
+    n = 200_000
+    m1 = impair.gilbert_elliott_mask(n, p_gb, p_bg, np.random.default_rng(42))
+    m2 = impair.gilbert_elliott_mask(n, p_gb, p_bg, np.random.default_rng(42))
+    assert np.array_equal(m1, m2)
+
+    # Exact stationary loss rate: pi_B = p_gb / (p_gb + p_bg)
+    expected_rate = p_gb / (p_gb + p_bg)
+    assert abs(m1.mean() - expected_rate) < 0.006
+
+    # Exact mean burst length: E[L_bad] = 1 / p_bg
+    runs, cur = [], 0
+    for v in m1:
+        if v:
+            cur += 1
+        elif cur:
+            runs.append(cur)
+            cur = 0
+    if cur:
+        runs.append(cur)
+    assert np.mean(runs) == pytest.approx(1.0 / p_bg, rel=0.06)
+
+    # Exact lag-1 autocorrelation: rho_1 = 1 - p_gb - p_bg
+    x = m1.astype(np.float64)
+    rho1 = float(np.corrcoef(x[:-1], x[1:])[0, 1])
+    assert rho1 == pytest.approx(1.0 - p_gb - p_bg, abs=0.02)
+
+
+def test_gilbert_elliott_edge_cases_and_validation(speechish):
+    assert not impair.gilbert_elliott_mask(100, 0.0, 0.3, np.random.default_rng(0)).any()
+    assert len(impair.gilbert_elliott_mask(0, 0.1, 0.5, np.random.default_rng(0))) == 0
+
+    with pytest.raises(ValueError):
+        impair.gilbert_elliott_mask(10, 0.1, 0.0, np.random.default_rng(0))
+    with pytest.raises(ValueError):
+        impair.gilbert_elliott_mask(10, -0.1, 0.5, np.random.default_rng(0))
+    with pytest.raises(ValueError):
+        impair.gilbert_elliott_mask(10, 0.1, 1.5, np.random.default_rng(0))
+
+    # Full 4-parameter Gilbert-Elliott emission probabilities
+    m = impair.gilbert_elliott_mask(
+        100_000, 0.05, 0.20, np.random.default_rng(7), p_loss_good=0.01, p_loss_bad=0.8
+    )
+    pi_b = 0.05 / 0.25
+    expected = (1 - pi_b) * 0.01 + pi_b * 0.8
+    assert abs(m.mean() - expected) < 0.01
+
+    audio, sr = speechish
+    out, realised = impair.gilbert_elliott_loss(audio, sr, 0.1, 0.3, np.random.default_rng(11))
+    assert len(out) == len(audio) and out.dtype == np.float32
+    assert 0.0 <= realised <= 1.0
+
+
+def test_acoustic_echo_delay_and_attenuation():
+    sr = 16000
+    imp = np.zeros(sr, dtype=np.float32)
+    imp[100] = 0.5
+    out = impair.acoustic_echo(imp, sr, delay_ms=50.0, attenuation_db=6.0)
+    assert len(out) == len(imp) and out.dtype == np.float32
+    delay = int(round(50.0 * sr / 1000.0))  # 800 samples
+    assert out[100] == pytest.approx(0.5, abs=1e-6)
+    expected_echo = 0.5 * 10 ** (-6.0 / 20.0)
+    assert out[100 + delay] == pytest.approx(expected_echo, rel=1e-5)
+    # Everywhere else stays zero
+    mask = np.ones(len(out), dtype=bool)
+    mask[[100, 100 + delay]] = False
+    assert np.all(out[mask] == 0.0)
+
+    # Zero delay is a no-op
+    noop = impair.acoustic_echo(imp, sr, delay_ms=0.0, attenuation_db=12.0)
+    assert np.array_equal(noop, imp)
+
+    with pytest.raises(ValueError):
+        impair.acoustic_echo(imp, sr, delay_ms=-1.0)
+    with pytest.raises(ValueError):
+        impair.acoustic_echo(imp, sr, delay_ms=20.0, attenuation_db=-3.0)
+
+
+def test_soft_clip_reduces_crest_factor_and_adds_odd_harmonics():
+    sr = 16000
+    t = np.arange(sr) / sr
+    sine = (0.4 * np.sin(2 * np.pi * 400 * t)).astype(np.float32)
+
+    noop = impair.soft_clip(sine, 0.0)
+    assert np.array_equal(noop, sine)
+
+    mild = impair.soft_clip(sine, 6.0)
+    heavy = impair.soft_clip(sine, 18.0)
+
+    # Peak preserved, odd symmetry preserved, determinism
+    assert float(np.max(np.abs(mild))) == pytest.approx(0.4, rel=1e-5)
+    assert float(np.max(np.abs(heavy))) == pytest.approx(0.4, rel=1e-5)
+    assert np.allclose(impair.soft_clip(-sine, 12.0), -impair.soft_clip(sine, 12.0), atol=1e-6)
+    assert np.array_equal(heavy, impair.soft_clip(sine, 18.0))
+
+    # Crest factor (peak / rms) strictly decreases with clip_db
+    cf_clean = np.max(np.abs(sine)) / rms(sine)
+    cf_mild = np.max(np.abs(mild)) / rms(mild)
+    cf_heavy = np.max(np.abs(heavy)) / rms(heavy)
+    assert cf_clean > cf_mild > cf_heavy
+
+    # 3rd harmonic (1200 Hz) energy grows with clipping
+    spec_clean = np.abs(np.fft.rfft(sine))
+    spec_mild = np.abs(np.fft.rfft(mild))
+    spec_heavy = np.abs(np.fft.rfft(heavy))
+    assert spec_heavy[1200] > spec_mild[1200] > spec_clean[1200] * 100
+
+    # Silent signal stays silent
+    zeros = np.zeros(100, dtype=np.float32)
+    assert np.array_equal(impair.soft_clip(zeros, 12.0), zeros)
+
+    with pytest.raises(ValueError):
+        impair.soft_clip(sine, -1.0)

@@ -20,3 +20,30 @@ conditions:
     sample_rate: 8000
     codec: mulaw
     noise: {type: babble, snr_db: 10}
+  - name: mulaw-8k-ge-burst
+    description: Gilbert-Elliott 2-state Markov burst loss (~9.1% stationary loss, mean burst ~67 ms).
+    sample_rate: 8000
+    codec: mulaw
+    burst_loss_p_good_to_bad: 0.03
+    burst_loss_p_bad_to_good: 0.30
+  - name: mulaw-8k-echo
+    description: Acoustic echo / sidetone slapback (80 ms delay, 10 dB attenuation).
+    sample_rate: 8000
+    codec: mulaw
+    echo_delay_ms: 80
+    echo_attenuation_db: 10
+  - name: mulaw-8k-clip
+    description: Soft microphone clipping (12 dB overdrive).
+    sample_rate: 8000
+    codec: mulaw
+    clip_db: 12
+  - name: mulaw-8k-harsh
+    description: Combined mobile stress condition (12 dB pink noise, echo, clipping, Gilbert-Elliott bursts).
+    sample_rate: 8000
+    codec: mulaw
+    noise: {type: pink, snr_db: 12}
+    echo_delay_ms: 60
+    echo_attenuation_db: 14
+    clip_db: 8
+    burst_loss_p_good_to_bad: 0.02
+    burst_loss_p_bad_to_good: 0.25

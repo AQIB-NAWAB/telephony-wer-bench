@@ -1,7 +1,7 @@
-"""Network and acoustic impairments: packet loss, jitter, noise, simple PLC.
+"""Network and acoustic impairments: packet loss, Gilbert-Elliott bursts, jitter, echo, clipping, noise, PLC.
 
-Everything takes an explicit ``numpy.random.Generator`` so a seed gives the
-same output every time.
+Everything random takes an explicit ``numpy.random.Generator`` so a seed gives
+the same output every time.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ def loss_mask(n_packets: int, loss: float, rng: np.random.Generator, burst: floa
     """
     if not 0.0 <= loss < 1.0:
         raise ValueError("loss must be in [0, 1)")
+    if not 0.0 <= burst < 1.0:
+        raise ValueError("burst must be in [0, 1)")
     if loss == 0.0 or n_packets == 0:
         return np.zeros(n_packets, dtype=bool)
     if burst <= 0.0:
@@ -36,6 +38,77 @@ def loss_mask(n_packets: int, loss: float, rng: np.random.Generator, burst: floa
         mask[i] = bad
         bad = rng.random() < (p_stay_bad if bad else p_gb)
     return mask
+
+
+def gilbert_elliott_mask(
+    n_packets: int,
+    p_good_to_bad: float,
+    p_bad_to_good: float,
+    rng: np.random.Generator,
+    p_loss_good: float = 0.0,
+    p_loss_bad: float = 1.0,
+) -> np.ndarray:
+    """Return a boolean loss mask from a 2-state Markov Gilbert-Elliott channel.
+
+    States are Good (G) and Bad (B) with transition probabilities
+    ``p_good_to_bad = P(B | G)`` and ``p_bad_to_good = P(G | B)``.
+    The initial state is drawn from the exact stationary distribution
+    ``pi_B = p_good_to_bad / (p_good_to_bad + p_bad_to_good)`` so there is no
+    startup bias.
+
+    With the defaults (``p_loss_good=0``, ``p_loss_bad=1``):
+      - stationary loss rate = ``p_good_to_bad / (p_good_to_bad + p_bad_to_good)``
+      - mean burst length    = ``1 / p_bad_to_good`` packets
+      - lag-1 autocorrelation = ``1 - p_good_to_bad - p_bad_to_good``
+    """
+    if not 0.0 <= p_good_to_bad <= 1.0:
+        raise ValueError("p_good_to_bad must be in [0, 1]")
+    if not 0.0 <= p_bad_to_good <= 1.0:
+        raise ValueError("p_bad_to_good must be in [0, 1]")
+    if not 0.0 <= p_loss_good <= 1.0 or not 0.0 <= p_loss_bad <= 1.0:
+        raise ValueError("p_loss_good and p_loss_bad must be in [0, 1]")
+    if p_good_to_bad > 0.0 and p_bad_to_good == 0.0:
+        raise ValueError("p_bad_to_good must be > 0 when p_good_to_bad > 0")
+    if n_packets == 0:
+        return np.zeros(0, dtype=bool)
+    if p_good_to_bad == 0.0:
+        if p_loss_good == 0.0:
+            return np.zeros(n_packets, dtype=bool)
+        return rng.random(n_packets) < p_loss_good
+
+    pi_bad = p_good_to_bad / (p_good_to_bad + p_bad_to_good)
+    p_stay_bad = 1.0 - p_bad_to_good
+    simple_emit = p_loss_good == 0.0 and p_loss_bad == 1.0
+
+    mask = np.zeros(n_packets, dtype=bool)
+    bad = bool(rng.random() < pi_bad)
+    for i in range(n_packets):
+        if simple_emit:
+            mask[i] = bad
+        else:
+            mask[i] = bool(rng.random() < (p_loss_bad if bad else p_loss_good))
+        bad = bool(rng.random() < (p_stay_bad if bad else p_good_to_bad))
+    return mask
+
+
+def gilbert_elliott_loss(
+    audio: np.ndarray,
+    sr: int,
+    p_good_to_bad: float,
+    p_bad_to_good: float,
+    rng: np.random.Generator,
+    plc: str = "repeat",
+    p_loss_good: float = 0.0,
+    p_loss_bad: float = 1.0,
+) -> tuple[np.ndarray, float]:
+    """Drop 20 ms packets using a Gilbert-Elliott Markov chain and conceal them."""
+    frames, n = _to_packets(audio, sr)
+    lost = gilbert_elliott_mask(
+        len(frames), p_good_to_bad, p_bad_to_good, rng, p_loss_good=p_loss_good, p_loss_bad=p_loss_bad
+    )
+    out = apply_plc(frames, lost, plc).reshape(-1)[:n]
+    realised = float(lost.mean()) if len(lost) else 0.0
+    return out.astype(np.float32), realised
 
 
 def apply_plc(frames: np.ndarray, lost: np.ndarray, mode: str = "repeat") -> np.ndarray:
@@ -165,6 +238,52 @@ def add_noise(
     speech = active_level(audio, sr)
     scale = speech / (10 ** (snr_db / 20.0)) / (rms(noise) + 1e-12)
     return (audio + noise[: len(audio)] * scale).astype(np.float32)
+
+
+def acoustic_echo(
+    audio: np.ndarray, sr: int, delay_ms: float, attenuation_db: float = 12.0
+) -> np.ndarray:
+    """Add single-tap acoustic echo / sidetone slapback: ``y[n] = x[n] + g * x[n - D]``.
+
+    ``delay_ms`` is the slapback delay in milliseconds (0 is a no-op).
+    ``attenuation_db`` is the echo attenuation in dB (>= 0; e.g. 12 dB gives
+    echo amplitude ~0.251 of the direct path). Output length matches input.
+    """
+    if delay_ms < 0.0:
+        raise ValueError("echo delay_ms must be >= 0")
+    if attenuation_db < 0.0:
+        raise ValueError("echo attenuation_db must be >= 0")
+    x = audio.astype(np.float32, copy=True)
+    delay_samples = int(round(delay_ms * sr / 1000.0))
+    if delay_samples == 0 or delay_samples >= len(x):
+        return x
+    gain = float(10.0 ** (-attenuation_db / 20.0))
+    out = x.astype(np.float64, copy=True)
+    out[delay_samples:] += gain * x[:-delay_samples].astype(np.float64)
+    return out.astype(np.float32)
+
+
+def soft_clip(audio: np.ndarray, clip_db: float) -> np.ndarray:
+    """Apply smooth microphone preamp / ADC soft clipping via normalized ``tanh``.
+
+    ``clip_db`` is the overdrive in dB (>= 0; 0 is a no-op). The signal is
+    driven by ``drive = 10 ** (clip_db / 20)`` relative to its peak amplitude
+    through ``tanh`` and rescaled so peak amplitude is preserved while crest
+    factor decreases and odd-order clipping harmonics increase monotonically
+    with ``clip_db``.
+    """
+    if clip_db < 0.0:
+        raise ValueError("clip_db must be >= 0")
+    x = audio.astype(np.float32, copy=True)
+    if clip_db == 0.0 or len(x) == 0:
+        return x
+    peak = float(np.max(np.abs(x)))
+    if peak <= 1e-12:
+        return x
+    drive = float(10.0 ** (clip_db / 20.0))
+    norm = np.tanh(drive)
+    y = peak * np.tanh(drive * (x.astype(np.float64) / peak)) / norm
+    return y.astype(np.float32)
 
 
 def resample_to(audio: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
